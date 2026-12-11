@@ -72,22 +72,30 @@ jobs:
                   if size > 2_000_000_000:
                       print(f'  SKIP too big {name} {size}', flush=True); continue
 
-                  # 下载
-                  print(f'  dl {name} {size:,}', flush=True)
-                  req = urllib.request.Request(
-                      f'https://api.github.com/repos/{SRC_REPO}/releases/assets/{a["id"]}')
-                  req.add_header('Authorization', 'token '+SRC_PAT)
-                  req.add_header('User-Agent', 'relay')
-                  req.add_header('Accept', 'application/octet-stream')
+                  # 下载（带重试）
                   local = '/tmp/'+name.replace('/', '_')
-                  with urllib.request.urlopen(req, timeout=1800) as r, open(local,'wb') as w:
-                      while True:
-                          chunk = r.read(8*1024*1024)
-                          if not chunk: break
-                          w.write(chunk)
-                  got = os.path.getsize(local)
-                  if got != size:
-                      print(f'  ERR size {got} != {size}', flush=True); os.remove(local); continue
+                  ok = False
+                  for att in range(3):
+                      try:
+                          print(f'  dl {name} {size:,} (try {att+1})', flush=True)
+                          req = urllib.request.Request(
+                              f'https://api.github.com/repos/{SRC_REPO}/releases/assets/{a["id"]}')
+                          req.add_header('Authorization', 'token '+SRC_PAT)
+                          req.add_header('User-Agent', 'relay')
+                          req.add_header('Accept', 'application/octet-stream')
+                          with urllib.request.urlopen(req, timeout=1800) as r, open(local,'wb') as w:
+                              while True:
+                                  chunk = r.read(8*1024*1024)
+                                  if not chunk: break
+                                  w.write(chunk)
+                          if os.path.getsize(local) == size:
+                              ok = True; break
+                          print(f'  ERR size {os.path.getsize(local)} != {size}', flush=True)
+                      except Exception as e:
+                          print(f'  ERR {type(e).__name__}: {e}', flush=True)
+                          time.sleep(5)
+                      if os.path.exists(local): os.remove(local)
+                  if not ok: continue
                   # 非零校验
                   with open(local,'rb') as f: head = f.read(65536)
                   if head == b'\0'*len(head):
