@@ -1,0 +1,106 @@
+name: Relay to public
+on:
+  workflow_dispatch:
+    inputs:
+      src_repo:
+        description: 'source repo (owner/name)'
+        default: '2334534714/cloud-checkin'
+        required: true
+      tag_prefix:
+        description: 'release tag prefix to relay'
+        default: 's2g'
+        required: true
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Relay assets
+        env:
+          SRC_PAT: ${{ secrets.RELAY_PAT }}
+          DST_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SRC_REPO: ${{ inputs.src_repo }}
+          TAG_PREFIX: ${{ inputs.tag_prefix }}
+          DST_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, time, sys
+
+          SRC_PAT = os.environ['SRC_PAT']; DST_TOKEN = os.environ['DST_TOKEN']
+          SRC_REPO = os.environ['SRC_REPO']; DST_REPO = os.environ['DST_REPO']
+          PREFIX = os.environ['TAG_PREFIX']
+
+          def api(url, token, method='GET', data=None, ctype=None):
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header('Authorization', 'token '+token)
+              req.add_header('User-Agent', 'relay')
+              req.add_header('Accept', 'application/vnd.github+json')
+              if ctype: req.add_header('Content-Type', ctype)
+              return urllib.request.urlopen(req, timeout=120)
+
+          def get_json(url, token):
+              with api(url, token) as r: return json.loads(r.read())
+
+          # 1) 列出源 Release
+          src_rels = get_json(f'https://api.github.com/repos/{SRC_REPO}/releases?per_page=50', SRC_PAT)
+          targets = [r for r in src_rels if r['tag_name'].startswith(PREFIX)]
+          print(f'found {len(targets)} releases', flush=True)
+
+          for rel in targets:
+              tag = rel['tag_name']
+              # 2) 目标 Release（存在则复用）
+              try:
+                  dst = get_json(f'https://api.github.com/repos/{DST_REPO}/releases/tags/{tag}', DST_TOKEN)
+              except urllib.error.HTTPError as e:
+                  if e.code != 404: raise
+                  body = json.dumps({'tag_name': tag, 'name': tag, 'body': 'relay'}).encode()
+                  with api(f'https://api.github.com/repos/{DST_REPO}/releases', DST_TOKEN,
+                           'POST', body, 'application/json') as r:
+                      dst = json.loads(r.read())
+
+              have = {a['name']: a['size'] for a in dst.get('assets', [])}
+              print(f'[{tag}] {len(rel["assets"])} assets, dst has {len(have)}', flush=True)
+
+              for a in rel['assets']:
+                  name, size = a['name'], a['size']
+                  if have.get(name) == size:
+                      print(f'  skip {name}', flush=True); continue
+                  if size > 2_000_000_000:
+                      print(f'  SKIP too big {name} {size}', flush=True); continue
+
+                  # 下载
+                  print(f'  dl {name} {size:,}', flush=True)
+                  req = urllib.request.Request(
+                      f'https://api.github.com/repos/{SRC_REPO}/releases/assets/{a["id"]}')
+                  req.add_header('Authorization', 'token '+SRC_PAT)
+                  req.add_header('User-Agent', 'relay')
+                  req.add_header('Accept', 'application/octet-stream')
+                  local = '/tmp/'+name.replace('/', '_')
+                  with urllib.request.urlopen(req, timeout=1800) as r, open(local,'wb') as w:
+                      while True:
+                          chunk = r.read(8*1024*1024)
+                          if not chunk: break
+                          w.write(chunk)
+                  got = os.path.getsize(local)
+                  if got != size:
+                      print(f'  ERR size {got} != {size}', flush=True); os.remove(local); continue
+                  # 非零校验
+                  with open(local,'rb') as f: head = f.read(65536)
+                  if head == b'\0'*len(head):
+                      print(f'  ERR all-zero {name}', flush=True); os.remove(local); continue
+
+                  # 上传
+                  import urllib.parse
+                  url = (f'https://uploads.github.com/repos/{DST_REPO}/releases/{dst["id"]}'
+                         f'/assets?name={urllib.parse.quote(name)}')
+                  with open(local,'rb') as f:
+                      data = f.read()
+                  try:
+                      with api(url, DST_TOKEN, 'POST', data, 'application/octet-stream') as r:
+                          print(f'  up ok {name}', flush=True)
+                  except urllib.error.HTTPError as e:
+                      print(f'  up FAIL {name} {e.code} {e.read().decode()[:150]}', flush=True)
+                  os.remove(local)
+          print('relay done', flush=True)
+          PY
