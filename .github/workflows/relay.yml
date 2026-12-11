@@ -11,6 +11,9 @@ on:
         default: 's2g'
         required: true
 
+permissions:
+  contents: write
+
 jobs:
   relay:
     runs-on: ubuntu-latest
